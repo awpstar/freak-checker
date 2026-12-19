@@ -765,6 +765,11 @@ static bool DeleteFileOrFolderPermanent(const std::wstring& path)
     if (!(attr & FILE_ATTRIBUTE_DIRECTORY))
         return DeleteFileW(path.c_str()) || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
 
+    // Do not traverse junctions or directory symlinks. Removing the link itself
+    // keeps a redirected freakcheck folder from reaching files elsewhere.
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT)
+        return RemoveDirectoryW(path.c_str()) || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+
     std::wstring mask = CombinePath(path, L"*");
 
     WIN32_FIND_DATAW data{};
@@ -1363,159 +1368,6 @@ static std::wstring TrimText(std::wstring text)
     return text;
 }
 
-static std::wstring ReadSmallUtf8TextFile(const std::wstring& path)
-{
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-
-    if (file == INVALID_HANDLE_VALUE)
-        return L"";
-
-    LARGE_INTEGER size{};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 32768)
-    {
-        CloseHandle(file);
-        return L"";
-    }
-
-    std::string bytes(static_cast<size_t>(size.QuadPart), '\0');
-    DWORD read = 0;
-    BOOL ok = ReadFile(file, &bytes[0], static_cast<DWORD>(bytes.size()), &read, nullptr);
-    CloseHandle(file);
-
-    if (!ok || read == 0)
-        return L"";
-
-    bytes.resize(read);
-
-    int wideLen = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
-    if (wideLen <= 0)
-        return L"";
-
-    std::wstring text(wideLen, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), &text[0], wideLen);
-    return TrimText(text);
-}
-
-static bool IsSafeCheckOutputFolder(const std::wstring& folder)
-{
-    if (folder.empty() || !DirectoryExists(folder))
-        return false;
-
-    std::wstring profile = GetCurrentUserProfilePath();
-    std::wstring freakCheck = GetFreakCheckFolderPathOnly();
-
-    if (!profile.empty() && IsPathUnderFolder(folder, profile))
-        return true;
-
-    if (!freakCheck.empty() && IsPathUnderFolder(folder, freakCheck))
-        return true;
-
-    if (IsPathUnderFolder(folder, L"C:\\PulseVisuals\\game"))
-        return true;
-
-    return false;
-}
-
-static void DeleteCheckOutputFilesInFolder(const std::wstring& folder, int& deletedCount)
-{
-    if (!IsSafeCheckOutputFolder(folder))
-        return;
-
-    const wchar_t* names[] = { L"check.txt", L"checktwinks.txt" };
-
-    for (const wchar_t* name : names)
-    {
-        std::wstring path = CombinePath(folder, name);
-        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
-            continue;
-
-        if (DeleteFileOrFolderPermanent(path))
-            ++deletedCount;
-    }
-}
-
-// check.txt / checktwinks.txt are written into the working directory of every
-// scanned game folder, so under .lunarclient they end up spread across many
-// profile subfolders. Walk the tree (bounded depth) and delete them all.
-static void DeleteCheckOutputFilesRecursive(const std::wstring& folder, int depth, int& deletedCount)
-{
-    if (depth < 0 || !DirectoryExists(folder))
-        return;
-
-    DeleteCheckOutputFilesInFolder(folder, deletedCount);
-
-    WIN32_FIND_DATAW data = {};
-    std::wstring mask = CombinePath(folder, L"*");
-    HANDLE hFind = FindFirstFileW(mask.c_str(), &data);
-
-    if (hFind == INVALID_HANDLE_VALUE)
-        return;
-
-    do
-    {
-        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-            continue;
-
-        if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0)
-            continue;
-
-        if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-            continue;
-
-        DeleteCheckOutputFilesRecursive(CombinePath(folder, data.cFileName), depth - 1, deletedCount);
-    }
-    while (FindNextFileW(hFind, &data));
-
-    FindClose(hFind);
-}
-
-static void DeletePowerShellCheckOutputFiles()
-{
-    std::vector<std::wstring> folders;
-
-    std::wstring marker = GetFreakCheckerLastCheckDirMarkerPath();
-    if (!marker.empty())
-    {
-        std::wstring lastFolder = ReadSmallUtf8TextFile(marker);
-        if (!lastFolder.empty())
-            AddUniquePath(folders, lastFolder);
-    }
-
-    AddUniquePath(folders, GetFreakCheckFolderPathOnly());
-
-    std::wstring profile = GetCurrentUserProfilePath();
-    if (!profile.empty())
-    {
-        AddUniquePath(folders, CombinePath(CombinePath(profile, L"AppData\\Roaming"), L".minecraft"));
-        AddUniquePath(folders, CombinePath(CombinePath(profile, L"AppData\\Roaming"), L".tlauncher\\legacy\\Minecraft\\game"));
-        AddUniquePath(folders, CombinePath(profile, L"Desktop"));
-        AddUniquePath(folders, CombinePath(profile, L"Downloads"));
-    }
-
-    AddUniquePath(folders, L"C:\\PulseVisuals\\game");
-
-    int deletedCount = 0;
-    for (const std::wstring& folder : folders)
-        DeleteCheckOutputFilesInFolder(folder, deletedCount);
-
-    // .lunarclient keeps per-profile working dirs, so recurse a bounded depth.
-    if (!profile.empty())
-    {
-        DeleteCheckOutputFilesRecursive(CombinePath(profile, L".lunarclient"), 6, deletedCount);
-        DeleteCheckOutputFilesRecursive(
-            CombinePath(CombinePath(profile, L"AppData\\Roaming"), L".minecraft"), 6, deletedCount);
-    }
-
-    if (!marker.empty())
-        DeleteFileW(marker.c_str());
-
-    if (deletedCount > 0)
-        PostLog(L"Удалены check.txt/checktwinks.txt: " + std::to_wstring(deletedCount));
-}
-
-
-
 static std::wstring QuoteCmdArgument(const std::wstring& value)
 {
     std::wstring out = L"\"";
@@ -1596,10 +1448,6 @@ static void ScheduleSelfDeleteAndCloseProgram()
         return;
 
     std::wstring exe = exePath;
-    std::wstring folder;
-    size_t slash = exe.find_last_of(L"\\/");
-    if (slash != std::wstring::npos)
-        folder = exe.substr(0, slash);
 
     wchar_t tempDir[MAX_PATH]{};
     std::wstring tempRoot = L"C:\\Windows\\Temp";
@@ -1616,25 +1464,13 @@ static void ScheduleSelfDeleteAndCloseProgram()
     script += L"@echo off\r\n";
     script += L"setlocal enableextensions\r\n";
     script += L"set \"HC_EXE=" + BatchSetValue(exe) + L"\"\r\n";
-    if (!folder.empty())
-        script += L"set \"HC_DIR=" + BatchSetValue(folder) + L"\"\r\n";
     script += L"for /l %%i in (1,1,30) do (\r\n";
-    script += L"  if not exist \"%HC_EXE%\" goto cleanup_dir\r\n";
+    script += L"  if not exist \"%HC_EXE%\" goto self_remove\r\n";
     script += L"  attrib -r -s -h \"%HC_EXE%\" >nul 2>nul\r\n";
     script += L"  del /f /q \"%HC_EXE%\" >nul 2>nul\r\n";
-    script += L"  if not exist \"%HC_EXE%\" goto cleanup_dir\r\n";
+    script += L"  if not exist \"%HC_EXE%\" goto self_remove\r\n";
     script += L"  timeout /t 1 /nobreak >nul\r\n";
     script += L")\r\n";
-    script += L":cleanup_dir\r\n";
-    if (!folder.empty())
-    {
-        script += L"for /l %%i in (1,1,10) do (\r\n";
-        script += L"  if not exist \"%HC_DIR%\" goto self_remove\r\n";
-        script += L"  rmdir /s /q \"%HC_DIR%\" >nul 2>nul\r\n";
-        script += L"  if not exist \"%HC_DIR%\" goto self_remove\r\n";
-        script += L"  timeout /t 1 /nobreak >nul\r\n";
-        script += L")\r\n";
-    }
     script += L":self_remove\r\n";
     script += L"(goto) 2>nul & del /f /q \"%~f0\"\r\n";
 
@@ -1649,9 +1485,8 @@ static void ScheduleSelfDeleteAndCloseProgram()
     if (GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir)))
         cmdExe = CombinePath(sysDir, L"cmd.exe");
 
-    // Run the batch directly inside a no-console cmd process. Using `start`
-    // creates a second command interpreter for .bat files and on some systems
-    // that minimized console can remain visible after FTK/FreakCheck deletion.
+    // Run the batch directly inside a hidden cmd process. It removes only the
+    // running FreakCheck executable after this process exits.
     std::wstring commandLine = QuoteCmdArgument(cmdExe) + L" /D /Q /C \"" + scriptPath + L"\"";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -1682,70 +1517,6 @@ static void ScheduleSelfDeleteAndCloseProgram()
 
 
 
-static void DeleteFreakCheckByNameInDesktopDownloads()
-{
-    std::wstring script;
-    script.reserve(8000);
-    script += LR"HCPS(
-$ErrorActionPreference='SilentlyContinue'
-[Console]::OutputEncoding=[System.Text.Encoding]::UTF8
-function Out($s){[Console]::WriteLine([string]$s)}
-function IsFreakExeName([string]$path){
-  try{ return ([IO.Path]::GetFileName($path) -ieq 'freakcheck.exe' -or [IO.Path]::GetFileName($path) -ieq 'holycheck.exe') }catch{return $false}
-}
-function RemovePermanent([string]$path){
-  try{
-    if([IO.File]::Exists($path)){[IO.File]::Delete($path); return (-not [IO.File]::Exists($path))}
-  }catch{}
-  return $false
-}
-function DeleteFreakExeFile([string]$path){
-  if(-not (IsFreakExeName $path)){return 0}
-  if(RemovePermanent $path){Out ('deleted exe: ' + $path); return 1}
-  Out ('delete exe failed: ' + $path)
-  return 0
-}
-function GetScanRoots(){
-  $roots=New-Object System.Collections.Generic.List[string]
-  foreach($drive in [IO.DriveInfo]::GetDrives()){
-    try{
-      if(-not $drive.IsReady){continue}
-      $users=Join-Path $drive.RootDirectory.FullName 'Users'
-      if(-not (Test-Path -LiteralPath $users)){continue}
-      foreach($profile in @(Get-ChildItem -LiteralPath $users -Directory -Force -ErrorAction SilentlyContinue)){
-        foreach($leaf in @('Desktop','Downloads')){
-          $root=Join-Path $profile.FullName $leaf
-          if(Test-Path -LiteralPath $root){[void]$roots.Add($root)}
-        }
-      }
-    }catch{}
-  }
-  return @($roots)
-}
-$deleted=0
-foreach($root in @(GetScanRoots)){
-  try{
-    foreach($f in @(Get-ChildItem -LiteralPath $root -Include 'freakcheck.exe','holycheck.exe' -File -Recurse -Depth 6 -Force -ErrorAction SilentlyContinue)){
-      $deleted += (DeleteFreakExeFile $f.FullName)
-    }
-  }catch{}
-}
-Out ('deleted-exe-count: ' + $deleted)
-)HCPS";
-
-    std::wstring output;
-    if (RunHiddenPowerShellScriptCapture(script, output, 60000))
-    {
-        DebugLogLine(L"delete", L"freakcheck.exe cleanup output=" + output);
-        PostLog(L"Удаление freakcheck.exe завершено");
-    }
-    else
-    {
-        PostLog(L"Удаление freakcheck.exe не выполнено");
-    }
-}
-
-
 // Anything still locked after the retry passes (an antivirus scan, a driver
 // handle) is queued for removal on the next boot. Needs admin rights;
 // failing is harmless because the folder is already mostly gone.
@@ -1756,7 +1527,7 @@ static void ScheduleFolderDeleteOnReboot(const std::wstring& path)
     if (attr == INVALID_FILE_ATTRIBUTES)
         return;
 
-    if (attr & FILE_ATTRIBUTE_DIRECTORY)
+    if ((attr & FILE_ATTRIBUTE_DIRECTORY) && !(attr & FILE_ATTRIBUTE_REPARSE_POINT))
     {
         std::wstring mask = CombinePath(path, L"*");
 
@@ -1786,97 +1557,37 @@ static void ScheduleFolderDeleteOnReboot(const std::wstring& path)
 static void DeleteFreakCheckWorker()
 {
     RequestCancelDownloads();
-
     AbortActiveHttpHandles();
 
-    std::wstring folder = GetFreakCheckFolderPathOnly();
+    for (int i = 0; i < 100 && (g_working.load() || g_activeSingleDownloads.load() > 0); ++i)
+        Sleep(100);
 
-    // SystemInformer/Recuva/FTK Imager live in Program Files, not the FreakCheck
-    // folder, so their uninstalls do not block the folder wipe. Kick them off
-    // first and let them run while we close processes and delete FreakCheck.
-    std::thread siThread(UninstallSystemInformerIfPresent);
-    std::thread recuvaThread(UninstallRecuvaIfPresent);
-    std::thread ftkThread(UninstallFtkImagerIfPresent);
-
-    // Cancel already fired above; don't sit around waiting on in-flight work.
-    for (int i = 0; i < 6 && (g_working.load() || g_activeSingleDownloads.load() > 0); ++i)
-        Sleep(50);
-
-    DeletePowerShellCheckOutputFiles();
-    DeleteFreakCheckByNameInDesktopDownloads();
-
-    PostLog(L"Закрываю программы");
-
-    // Everything 1.5 ставится службой прямо из нашей папки: после убийства
-    // процесса диспетчер служб поднимает его снова, и папка не удаляется
-    // (на части ПК из-за этого удаление подолгу висело). Если служба ссылается
-    // на наш exe — штатно останавливаем и снимаем её ДО удаления папки.
-    // Чужая служба Everything (например, из Program Files) не трогается.
-    auto stopEverythingServiceIfOurs = [&folder](const wchar_t* serviceName)
+    if (g_working.load() || g_activeSingleDownloads.load() > 0)
     {
-        std::wstring qcOut;
-        std::wstring qcCmd = L"sc.exe qc \"" + std::wstring(serviceName) + L"\" 4096";
-
-        if (!RunHiddenCommandCapture(qcCmd, qcOut, 8000))
-            return;
-
-        std::wstring lowerOut = ToLower(qcOut);
-        std::wstring lowerFolder = ToLower(folder);
-
-        if (lowerFolder.size() < 4 || lowerOut.find(lowerFolder) == std::wstring::npos)
-            return; // служба чужая — не наша папка, оставляем в покое
-
-        std::wstring svcOut;
-        RunHiddenCommandCapture(L"sc.exe stop \"" + std::wstring(serviceName) + L"\"", svcOut, 10000);
-        RunHiddenCommandCapture(L"sc.exe delete \"" + std::wstring(serviceName) + L"\"", svcOut, 8000);
-        PostLog(L"Служба Everything остановлена и снята");
-    };
-
-    stopEverythingServiceIfOurs(L"Everything");
-    stopEverythingServiceIfOurs(L"Everything (1.5a)");
-
-    // Kill anything holding a lock up front: the FreakCheck helpers, the shells
-    // that launched them, and the download/extract tools. Releasing the locks
-    // first makes the folder deletion below succeed on the first pass.
-    CloseProcessesByName({
-        L"powershell.exe", L"pwsh.exe", L"conhost.exe",
-        L"curl.exe", L"7z.exe", L"7za.exe", L"7zg.exe", L"WinRAR.exe", L"Rar.exe",
-        L"recuva.exe", L"recuva64.exe", L"FTK Imager.exe", L"Exterro_FTK_Imager_(x64).exe" });
-
-    // DeleteDirectoryTree re-kills folder processes and retries internally, so
-    // one call already clears freshly released locks. A single extra kill+retry
-    // covers the rare straggler without the old multi-second retry storm.
-    CloseProcessesFromFolder(folder);
-    bool removed = DeleteDirectoryTree(folder);
-
-    if (!removed)
-    {
-        CloseProcessesFromFolder(folder);
-        removed = DeleteDirectoryTree(folder);
+        PostLog(L"Не удалось остановить загрузки; удаление отменено");
+        g_deleteInProgress = false;
+        SetDownloadControlsEnabled(true);
+        return;
     }
 
-    if (removed)
+    std::wstring folder = GetFreakCheckFolderPathOnly();
+    if (IsSafeFreakCheckDeletionTarget(folder))
     {
-        PostLog(L"Папка удалена полностью");
+        bool removed = DeleteDirectoryTree(folder);
+        if (!removed)
+        {
+            ScheduleFolderDeleteOnReboot(folder);
+            PostLog(L"Папка freakcheck будет удалена после перезагрузки");
+        }
+        else
+        {
+            PostLog(L"Удалена папка Загрузки\\freakcheck");
+        }
     }
     else
     {
-        if (IsSafeFreakCheckDeletionTarget(folder))
-            ScheduleFolderDeleteOnReboot(folder);
-
-        PostLog(L"Остатки удалятся после перезагрузки, завершаю FreakCheck");
+        PostLog(L"Папка Загрузки\\freakcheck не найдена");
     }
-
-    // Не ждём фоновые деинсталляторы бесконечно: ожидание join() здесь могло
-    // зависить самоудаление, если внешний uninstall/процесс не завершался.
-    // Потоки отделяем, а основной процесс закрывается; Windows 10/11 корректно
-    // завершит их вместе с процессом без зависания UI.
-    if (siThread.joinable())
-        siThread.detach();
-    if (recuvaThread.joinable())
-        recuvaThread.detach();
-    if (ftkThread.joinable())
-        ftkThread.detach();
 
     ClearActiveDownloads();
     g_deleteInProgress = false;
